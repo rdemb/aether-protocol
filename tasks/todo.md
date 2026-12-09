@@ -31,18 +31,37 @@ Stan: kod napisany i skompilowany w CI (run 48381745181, a9ad715: Kotlin bez ost
 - [x] minSdk 26 → 29 (L2CAP CoC wymaga Androida 10)
 - [ ] Najpierw goły test transportu (rada Neona): wiadomość testowa między telefonami + logcat, dopiero potem pełny scenariusz akceptacyjny
 
+### 0c. Iteracja 2 — po pierwszym teście w terenie (2026-12-09)
+Legenda: `[~]` = kod gotowy i skompilowany w CI, czeka na potwierdzenie na telefonach.
+Wynik testu: 2 wiadomości A→B doszły („c”, „co tam?”), kolejne nie. B: `Synchronizacje: 5`, A: `Synchronizacje: 0`.
+Wniosek: wymiana kończy się sukcesem tylko po jednej stronie → druga traci potwierdzenie i **odrzuca to, co dostała** (B→A nie działałoby wcale).
+- [~] Wyścig przy zamykaniu L2CAP: `close()` porzuca niewysłane „done” → ramki peera przyjmowane od razu po odbiorze oferty, zamknięcie dopiero po `LINGER_MS`
+- [~] Wyłączenie Bluetooth (np. tryb samolotowy) zabija radio, a UI dalej pokazuje „Beacon ON • Skan ON” → nasłuch `ACTION_STATE_CHANGED`, stop/start radia, prawdziwa telemetria
+- [~] Log diagnostyczny w aplikacji (przycisk LOG + kopiuj) — testy bez komputera
+- [~] Status „Przekazano ✓” u nadawcy po potwierdzonej wymianie (dziś wszystko wisi na „czeka na spotkanie”)
+- [~] Ekran wyłączony: tryb ECO = `BALANCED` (przy zgaszonym ekranie AOSP schodzi z `LOW_POWER` do 512 ms / 10,24 s, z `BALANCED` do 183/730 ms), `PARTIAL_WAKE_LOCK` na czas sesji, prośba o wyjątek od optymalizacji baterii
+- [x] Trwały stan silnika (liczniki + znane SID + outbox) w jednym pliku atomowym: restart/aktualizacja nie gubi niewysłanych wiadomości i nie pokazuje doręczonych drugi raz (test regresyjny w Rust)
+- [~] Stały klucz debug w repo → kolejne APK instalują się jako aktualizacja, bez odinstalowania i ponownego parowania
+
 ## Faza 1 — telefon w kieszeni jako kurier DTN
 Kryterium: 3 telefony (A, kurier C, B), C przenosi wiadomość między A i B, które nigdy się nie spotkały; wszystkie z wyłączonym ekranem.
 
 - [ ] Wymiana zbiorów przy spotkaniu: Minisketch (już jest w rdzeniu, dziś nieużywany) + transfer hurtowy po L2CAP
 - [ ] Role energetyczne: telefon ładowany (auto, powerbank) = agresywny przekaźnik; niska bateria = tylko odbiór
 - [ ] Symulator modelujący faktycznie zaimplementowany protokół (dziś zakłada 22 pakiety w obie strony na spotkanie)
+- [ ] Skalowanie synchronizacji (Carbon/Neon, red-team 2026-12-09): `hello` to płaska lista SID (8 B każdy) i rośnie bez końca → Minisketch/IBLT; `seen_cache` bez limitu → wygaszanie po 73 h
+- [ ] 10+ telefonów: losowy rozrzut zapasu 15 s (dziś wszyscy uderzają w tej samej sekundzie), kolejka połączeń (kontroler prowadzi jedno `LE_Create_Connection` naraz)
+- [ ] Trwały bufor kurierski (dziś w pamięci — restart telefonu-kuriera gubi cudze wiadomości) + historia czatu na dysku
+- [ ] Przeżycie restartu procesu: skan z `PendingIntent` (system budzi aplikację przy trafieniu filtra) + start po `BOOT_COMPLETED`; instrukcja „Autostart / bez ograniczeń baterii” dla Xiaomi/Huawei/Samsung
+- [ ] Potwierdzenie doręczenia end-to-end (odbiorca odsyła ACK) — dziś „Przekazano ✓” znaczy tylko „jest u telefonu w zasięgu”
 
 - [ ] Wybór kurierów wg „entropii spotkań” (pomysł Neona ≈ PRoPHET): więcej kopii dla węzłów, które mijają wielu ludzi
 - [ ] Parowanie przez QR (klucz 256-bit zamiast hasła; rola A/B rozstrzygana przez to, kto pokazuje kod)
 - [ ] Wiadomość „sealed box” do klucza X25519 odbiorcy (pomysł Carbona) — wykorzystuje efemeryczny klucz, który dziś jest generowany i wyrzucany
 
 ## Faza 2 — zasięg poza „kilkadziesiąt metrów”
+- [ ] Prawo: modele są **sprzeczne** co do PMR446 (Carbon: dane dozwolone w trybie bezpośrednim; Neon: analogowe PMR446 = tylko mowa wg ECC/DEC/(15)05) → sprawdzić w tekście źródłowym przed jakimkolwiek testem. Oba zgodne: przekaźnik bezobsługowy na PMR446 = nielegalny
+- [ ] CB 27 MHz (PR27): wg obu modeli rozporządzenie nie zakazuje danych (do weryfikacji w Dz.U.); w Polsce CB jest powszechne (kierowcy) → realny kandydat na most 5–15 km
 - [ ] Most akustyczny do krótkofalówki PMR446 (pomysł obu modeli; sprawdzone w praktyce przez APRS/AFSK): modem w paśmie mowy ~1–3 kHz z odzyskiwaniem zegara; realnie 1–3 km w mieście; do sprawdzenia legalność transmisji danych na PMR446 (UKE)
 - [ ] Most BLE ↔ LoRa (węzły ESP32 + SX1262, ekosystem Meshtastic/Reticulum); ramka 254 B ≈ limit LoRa 255 B
 - [ ] Stałe „skrzynki kontaktowe” (ESP32 + powerbank) w schronach/sklepach jako zawsze włączone bufory DTN

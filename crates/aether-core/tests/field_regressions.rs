@@ -164,3 +164,45 @@ fn dtn_courier_sync_delivers_and_does_not_resend() {
     assert_eq!(delivered, buffered, "B musi odszyfrować wszystko, co przyniósł kurier");
     assert!(c.sync_offer(&b.sync_hello(), E0 + 2).is_empty(), "B zna już wszystkie ramki kuriera");
 }
+
+/// Scenariusz G: restart / aktualizacja aplikacji między spotkaniami. Stan silnika (liczniki,
+/// znane SID, outbox) wraca z jednego zapisu: niewysłana wiadomość nie ginie, a doręczone
+/// nie są pokazywane drugi raz ani buforowane jako cudze.
+#[test]
+fn g_restart_keeps_outbox_and_does_not_redeliver() {
+    let mut rng = StdRng::seed_from_u64(0x60);
+    let (mut a, mut b) = paired_pair(E0);
+    for n in 0..2 {
+        a.compose_message_packet(1, &format!("przed restartem {n}"), 0x08, E0, &mut rng).unwrap();
+    }
+    let first = meet(&mut a, &mut b, E0, &mut rng);
+    assert_eq!(first.iter().filter(|e| matches!(e, ReceivedEvent::DecryptedMessage { .. })).count(), 2);
+    a.compose_message_packet(1, "czeka w outboxie", 0x08, E0, &mut rng).unwrap();
+
+    // Restart obu telefonów: parowanie z zapisanego hasła + stan z pliku.
+    let (a_state, b_state) = (a.export_state(), b.export_state());
+    let (mut a2, mut b2) = paired_pair(E0 + 1);
+    a2.import_state(&a_state, E0 + 1).expect("stan A");
+    b2.import_state(&b_state, E0 + 1).expect("stan B");
+
+    let after = meet(&mut a2, &mut b2, E0 + 1, &mut rng);
+    assert_eq!(after.len(), 1, "B zna już dwie pierwsze ramki — A wysyła tylko zaległą");
+    assert_decrypted(&after[0], "czeka w outboxie", "zaległa wiadomość po restarcie");
+    assert_eq!(b2.dtn.buffer.len(), 0, "własne wiadomości nie mogą trafić do bufora kurierskiego");
+
+    let pkt = a2.compose_message_packet(1, "nowa", 0x08, E0 + 1, &mut rng).unwrap();
+    match b2.receive_packet(&pkt, E0 + 1, &mut rng) {
+        ReceivedEvent::DecryptedMessage { seq, .. } => assert_eq!(seq, 3, "licznik nadawcy wraca z zapisu"),
+        other => panic!("nowa po restarcie: {other:?}"),
+    }
+}
+
+/// Uszkodzony lub obcy plik stanu jest odrzucany bez paniki i bez zmiany silnika.
+#[test]
+fn g_corrupted_state_is_rejected() {
+    let (mut a, _) = paired_pair(E0);
+    let good = a.export_state();
+    assert!(a.import_state(&good[..good.len() - 1], E0).is_err());
+    assert!(a.import_state(b"not a state", E0).is_err());
+    assert!(a.import_state(&[], E0).is_err());
+}

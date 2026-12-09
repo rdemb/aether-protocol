@@ -71,15 +71,14 @@ impl MobileAetherEngine {
         }
     }
 
-    /// Odtwarza liczniki sesji po restarcie aplikacji (z SharedPreferences).
-    pub fn restore_counters(&self, contact_id: u32, tx_next_seq: u32, rx_next_seq: u32, epoch_hour: u64) {
-        let mut guard = self.messenger.lock().unwrap();
-        guard.restore_session_counters(contact_id, tx_next_seq, rx_next_seq, epoch_hour);
+    /// Stan silnika do pliku (liczniki + znane SID + outbox), patrz `AetherMessenger::export_state`.
+    pub fn export_state(&self) -> Vec<u8> {
+        self.messenger.lock().unwrap().export_state()
     }
 
-    /// Liczniki sesji do zapisu: (następny seq nadawczy, najwyższy odebrany seq + 1).
-    pub fn session_counters(&self, contact_id: u32) -> Option<(u32, u32)> {
-        self.messenger.lock().unwrap().session_counters(contact_id)
+    /// Odtwarza stan z pliku po restarcie; `false` = plik uszkodzony (silnik bez zmian).
+    pub fn import_state(&self, blob: &[u8], epoch_hour: u64) -> bool {
+        self.messenger.lock().unwrap().import_state(blob, epoch_hour).is_ok()
     }
 
     /// Synchronizacja przy spotkaniu, krok 1: znane SID (8 B LE każdy).
@@ -126,7 +125,7 @@ impl MobileAetherEngine {
 mod android_jni {
     use super::*;
     use jni::objects::{JByteArray, JClass, JShortArray, JString};
-    use jni::sys::{jboolean, jbyteArray, jint, jlong, jshortArray, jstring};
+    use jni::sys::{jboolean, jbyteArray, jint, jlong, jshortArray, jstring, JNI_FALSE, JNI_TRUE};
     use jni::JNIEnv;
 
     #[no_mangle]
@@ -223,42 +222,37 @@ mod android_jni {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeRestoreCounters(
-        _env: JNIEnv,
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeExportState(
+        env: JNIEnv,
         _class: JClass,
         handle: jlong,
-        contact_id: jint,
-        tx_next_seq: jint,
-        rx_next_seq: jint,
-        epoch_hour: jlong,
-    ) {
+    ) -> jbyteArray {
         if handle == 0 {
-            return;
+            return env.byte_array_from_slice(&[]).unwrap().into_raw();
         }
         let engine = unsafe { &*(handle as *const MobileAetherEngine) };
-        engine.restore_counters(
-            contact_id.max(0) as u32,
-            tx_next_seq.max(0) as u32,
-            rx_next_seq.max(0) as u32,
-            epoch_hour.max(0) as u64,
-        );
+        env.byte_array_from_slice(&engine.export_state()).unwrap().into_raw()
     }
 
-    /// Zwraca liczniki spakowane w jeden jlong: (tx_next_seq << 32) | rx_next_seq; -1 = brak sesji.
     #[no_mangle]
-    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeSessionCounters(
-        _env: JNIEnv,
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeImportState(
+        env: JNIEnv,
         _class: JClass,
         handle: jlong,
-        contact_id: jint,
-    ) -> jlong {
+        blob: JByteArray,
+        epoch_hour: jlong,
+    ) -> jboolean {
         if handle == 0 {
-            return -1;
+            return JNI_FALSE;
         }
+        let Ok(bytes) = env.convert_byte_array(blob) else {
+            return JNI_FALSE;
+        };
         let engine = unsafe { &*(handle as *const MobileAetherEngine) };
-        match engine.session_counters(contact_id.max(0) as u32) {
-            Some((tx, rx)) => (((tx as u64) << 32) | rx as u64) as jlong,
-            None => -1,
+        if engine.import_state(&bytes, epoch_hour.max(0) as u64) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
         }
     }
 

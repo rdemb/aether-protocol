@@ -39,16 +39,12 @@ class AetherNativeBridge(maxBufferPackets: Int = 120) : Closeable {
     fun ingestFrame(frame254: ByteArray, gnssEpochHour: Long): String =
         withHandle { nativeIngestFrame(it, frame254, gnssEpochHour) }
 
-    /** Odtwarza liczniki sesji po restarcie (tx = następny seq nadawczy, rx = najwyższy odebrany + 1). */
-    fun restoreCounters(contactId: Int, txNextSeq: Int, rxNextSeq: Int, epochHour: Long) =
-        withHandle { nativeRestoreCounters(it, contactId, txNextSeq, rxNextSeq, epochHour) }
+    /** Stan silnika do pliku: liczniki sesji, znane SID i outbox (niewysłane wiadomości). */
+    fun exportState(): ByteArray = withHandle { nativeExportState(it) }
 
-    /** Liczniki sesji do zapisu jako (tx, rx) albo null, gdy kontakt nie jest sparowany. */
-    fun sessionCounters(contactId: Int): Pair<Int, Int>? {
-        val packed = withHandle { nativeSessionCounters(it, contactId) }
-        if (packed < 0) return null
-        return (packed ushr 32).toInt() to (packed and 0xFFFF_FFFFL).toInt()
-    }
+    /** Odtwarza stan po restarcie (po sparowaniu kontaktów); false = plik uszkodzony, silnik bez zmian. */
+    fun importState(blob: ByteArray, epochHour: Long): Boolean =
+        withHandle { nativeImportState(it, blob, epochHour) }
 
     /** Synchronizacja przy spotkaniu, krok 1: znane SID (8 B każdy). */
     fun syncHello(): ByteArray = withHandle { nativeSyncHello(it) }
@@ -95,10 +91,8 @@ class AetherNativeBridge(maxBufferPackets: Int = 120) : Closeable {
             handle: Long, contactId: Int, text: String, decayClass: Int, gnssEpochHour: Long
         ): ByteArray
         @JvmStatic private external fun nativeIngestFrame(handle: Long, frame: ByteArray, gnssEpochHour: Long): String
-        @JvmStatic private external fun nativeRestoreCounters(
-            handle: Long, contactId: Int, txNextSeq: Int, rxNextSeq: Int, epochHour: Long
-        )
-        @JvmStatic private external fun nativeSessionCounters(handle: Long, contactId: Int): Long
+        @JvmStatic private external fun nativeExportState(handle: Long): ByteArray
+        @JvmStatic private external fun nativeImportState(handle: Long, blob: ByteArray, epochHour: Long): Boolean
         @JvmStatic private external fun nativeSyncHello(handle: Long): ByteArray
         @JvmStatic private external fun nativeSyncOffer(handle: Long, peerHello: ByteArray, epochHour: Long): ByteArray
         @JvmStatic private external fun nativeInventoryDigest(handle: Long): Long

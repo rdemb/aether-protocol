@@ -7,7 +7,7 @@
 //! - Rotating 8-byte GNSS oblivious tags with O(1) lookup across a 73-hour DTN window
 //! - Elligator-2 (+2 MSB) ephemeral key obfuscation & asymmetric BLAKE3-PoW (D=18)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use blake3::Hasher;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
@@ -15,15 +15,20 @@ use rand_core::{CryptoRngCore, RngCore};
 use thiserror::Error;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::decay::resolve_gnss_epoch;
+use crate::decay::{resolve_gnss_epoch, MAX_DTN_AGE_HOURS, MAX_FUTURE_DRIFT_HOURS};
 use crate::dtn::{DtnNode, IngestDecision};
 use crate::elligator::generate_elligator2_ephemeral;
 use crate::pow::{seal_packet_with_pow, verify_packet_pow, POW_DIFFICULTY_MIN};
-use crate::tag::{derive_session_tag, TagChainState};
+use crate::tag::{derive_session_tag, ObliviousTagIndex, TagChainState};
 use crate::wire::{
     CtrlByte, InnerPlaintext, OuterPacket, PacketClass, INNER_PLAINTEXT_SIZE, MAX_INNER_PAYLOAD,
     PACKET_SIZE,
 };
+
+/// Okno przesuwne tagów odbiorczych: ile numerów `seq` wstecz od najwyższego odebranego
+/// (tolerancja zmiany kolejności przez DTN) i ile do przodu (wiadomości jeszcze w drodze).
+pub const RX_WINDOW_BACK: u32 = 32;
+pub const RX_WINDOW_AHEAD: u32 = 64;
 
 #[derive(Debug, Error)]
 pub enum MessengerError {
@@ -44,7 +49,10 @@ pub struct PeerSession {
     pub tx_enc_key: [u8; 32],
     pub rx_enc_key: [u8; 32],
     pub tx_tag_chain: TagChainState,
+    /// Stan łańcucha tagów odbiorczych na początku okna przesuwnego.
     pub rx_tag_chain: TagChainState,
+    /// Najwyższy odebrany `seq` + 1 (0 = nic jeszcze nie odebrano).
+    pub rx_next_seq: u32,
 }
 
 /// Derives directional TX/RX encryption and oblivious tag keys from a shared secret
@@ -88,6 +96,7 @@ pub fn derive_paired_session(
             chain_tag_key: rx_tag_key,
             next_seq: 0,
         },
+        rx_next_seq: 0,
     }
 }
 
@@ -132,7 +141,11 @@ pub enum ReceivedEvent {
 pub struct AetherMessenger {
     pub dtn: DtnNode,
     pub sessions: HashMap<u32, PeerSession>,
+    /// Własne ramki (SID -> ramka, epoka) oferowane przy każdym spotkaniu aż do wygaśnięcia (72 h).
+    pub outbox: HashMap<u64, (OuterPacket, u64)>,
     relay_cursor: usize,
+    /// Epoka, dla której zbudowano indeks tagów (`None` = indeks do przebudowy).
+    indexed_epoch: Option<u64>,
 }
 
 impl AetherMessenger {
@@ -140,12 +153,13 @@ impl AetherMessenger {
         Self {
             dtn: DtnNode::new(max_buffer_packets),
             sessions: HashMap::new(),
+            outbox: HashMap::new(),
             relay_cursor: 0,
+            indexed_epoch: None,
         }
     }
 
-    /// Pairs a contact using a shared passphrase (e.g. spoken in person or scanned via QR)
-    /// and precomputes O(1) oblivious tags for the next 64 messages across [-4h, +1h] GNSS epochs.
+    /// Pairs a contact using a shared passphrase (e.g. spoken in person or scanned via QR).
     pub fn pair_contact(
         &mut self,
         contact_id: u32,
@@ -155,22 +169,68 @@ impl AetherMessenger {
         current_epoch_hour: u64,
     ) {
         let session = derive_paired_session(contact_id, display_name, passphrase, is_initiator);
-        self.precompute_rx_tags(&session, current_epoch_hour, 64);
         self.sessions.insert(contact_id, session);
+        self.rebuild_tag_index(current_epoch_hour);
     }
 
-    /// Precomputes O(1) lookup tags so incoming frames decrypt immediately even after DTN delays.
-    pub fn precompute_rx_tags(&mut self, session: &PeerSession, current_epoch_hour: u64, lookahead: usize) {
-        let mut chain = session.rx_tag_chain.clone();
-        for _ in 0..lookahead {
-            let (msg_tag_key, seq) = chain.advance();
-            // Cover [-24h .. +1h] hourly epochs (26 hours of DTN transit tolerance in RAM)
-            let start_ep = current_epoch_hour.saturating_sub(24);
-            let end_ep = current_epoch_hour.saturating_add(1);
-            for ep in start_ep..=end_ep {
-                let tag = derive_session_tag(&msg_tag_key, ep);
-                self.dtn.tag_index.insert(tag, session.contact_id, seq);
+    /// Liczniki sesji do trwałego zapisu: (następny `seq` nadawczy, najwyższy odebrany `seq` + 1).
+    pub fn session_counters(&self, contact_id: u32) -> Option<(u32, u32)> {
+        self.sessions
+            .get(&contact_id)
+            .map(|s| (s.tx_tag_chain.next_seq, s.rx_next_seq))
+    }
+
+    /// Odtwarza liczniki po restarcie aplikacji. Tylko do przodu: łańcucha haszy nie da się cofnąć,
+    /// a ponowne użycie `seq` nadawczego powtórzyłoby tagi.
+    pub fn restore_session_counters(
+        &mut self,
+        contact_id: u32,
+        tx_next_seq: u32,
+        rx_next_seq: u32,
+        current_epoch_hour: u64,
+    ) {
+        let Some(s) = self.sessions.get_mut(&contact_id) else {
+            return;
+        };
+        while s.tx_tag_chain.next_seq < tx_next_seq {
+            s.tx_tag_chain.advance();
+        }
+        s.rx_next_seq = s.rx_next_seq.max(rx_next_seq);
+        self.rebuild_tag_index(current_epoch_hour);
+    }
+
+    /// Przebudowuje indeks O(1) tagów wszystkich kontaktów: okno `seq` wokół najwyższego
+    /// odebranego numeru × wszystkie epoki akceptowane przez DTN ([-72 h, +1 h]).
+    fn rebuild_tag_index(&mut self, current_epoch_hour: u64) {
+        let mut index = ObliviousTagIndex::new();
+        let first_ep = current_epoch_hour.saturating_sub(MAX_DTN_AGE_HOURS);
+        let last_ep = current_epoch_hour.saturating_add(MAX_FUTURE_DRIFT_HOURS);
+        for session in self.sessions.values_mut() {
+            let window_start = session.rx_next_seq.saturating_sub(RX_WINDOW_BACK);
+            while session.rx_tag_chain.next_seq < window_start {
+                session.rx_tag_chain.advance();
             }
+            let window_end = session.rx_next_seq.saturating_add(RX_WINDOW_AHEAD);
+            let mut chain = session.rx_tag_chain.clone();
+            while chain.next_seq < window_end {
+                let (msg_tag_key, seq) = chain.advance();
+                for ep in first_ep..=last_ep {
+                    index.insert(derive_session_tag(&msg_tag_key, ep), session.contact_id, seq);
+                }
+            }
+        }
+        self.dtn.tag_index = index;
+        self.indexed_epoch = Some(current_epoch_hour);
+    }
+
+    /// Przesuwa okno odbiorcze za najwyższy odebrany `seq` danego kontaktu.
+    fn advance_rx_window(&mut self, contact_id: u32, seq: u32, current_epoch_hour: u64) {
+        let Some(s) = self.sessions.get_mut(&contact_id) else {
+            return;
+        };
+        if seq >= s.rx_next_seq {
+            s.rx_next_seq = seq.saturating_add(1);
+            self.rebuild_tag_index(current_epoch_hour);
         }
     }
 
@@ -250,7 +310,10 @@ impl AetherMessenger {
 
         // Mark as seen locally so we don't re-ingest our own bounced frame
         let pkt = OuterPacket { raw };
-        self.dtn.seen_cache.insert(pkt.short_id());
+        let sid = pkt.short_id();
+        self.dtn.seen_cache.insert(sid);
+        // Własna ramka czeka w outboxie na każde kolejne spotkanie (store-and-forward).
+        self.outbox.insert(sid, (pkt, current_epoch_hour));
         Ok(raw)
     }
 
@@ -263,6 +326,9 @@ impl AetherMessenger {
         current_epoch_hour: u64,
         rng: &mut impl CryptoRngCore,
     ) -> ReceivedEvent {
+        if self.indexed_epoch != Some(current_epoch_hour) {
+            self.rebuild_tag_index(current_epoch_hour);
+        }
         let decision = self.dtn.ingest_packet(raw, current_epoch_hour, rng);
         match decision {
             IngestDecision::DeliveredToLocalContact {
@@ -279,6 +345,7 @@ impl AetherMessenger {
                 let Some(session) = self.sessions.get(&contact_id) else {
                     return ReceivedEvent::Rejected { reason: "NO_SESSION" };
                 };
+                let sender_name = session.display_name.clone();
                 let aad = pkt.build_aad_core(ctrl.to_u8(), epoch_lsb);
                 let (mut aead_k, aead_n) =
                     derive_aead_key_nonce(&session.rx_enc_key, pkt.ephemeral_rep(), epoch_hour);
@@ -302,9 +369,10 @@ impl AetherMessenger {
                     return ReceivedEvent::Rejected { reason: "INNER_HDR" };
                 };
                 let text = String::from_utf8_lossy(&inner.payload).to_string();
+                self.advance_rx_window(contact_id, seq, current_epoch_hour);
                 ReceivedEvent::DecryptedMessage {
                     contact_id,
-                    sender_name: session.display_name.clone(),
+                    sender_name,
                     seq,
                     text,
                     epoch_hour,
@@ -338,5 +406,48 @@ impl AetherMessenger {
         let idx = self.relay_cursor % keys.len();
         self.relay_cursor = self.relay_cursor.wrapping_add(1);
         self.dtn.buffer.get(&keys[idx]).map(|(pkt, _, _)| pkt.raw)
+    }
+
+    /// Usuwa z outboxu i bufora DTN ramki starsze niż okno DTN (72 h).
+    fn prune_expired(&mut self, current_epoch_hour: u64) {
+        let fresh = |ep: u64| current_epoch_hour.saturating_sub(ep) <= MAX_DTN_AGE_HOURS;
+        self.outbox.retain(|_, (_, ep)| fresh(*ep));
+        self.dtn.buffer.retain(|_, (_, _, ep)| fresh(*ep));
+    }
+
+    /// Synchronizacja, krok 1: wszystkie znane mi SID (8 B LE każdy) — „tych mi nie wysyłaj”.
+    pub fn sync_hello(&self) -> Vec<u8> {
+        let mut sids: Vec<u64> = self.dtn.seen_cache.iter().copied().collect();
+        sids.sort_unstable();
+        sids.iter().flat_map(|s| s.to_le_bytes()).collect()
+    }
+
+    /// Synchronizacja, krok 2: ramki, których peer nie zna (najpierw własne, potem kurierskie),
+    /// sklejone po 254 B.
+    pub fn sync_offer(&mut self, peer_hello: &[u8], current_epoch_hour: u64) -> Vec<u8> {
+        self.prune_expired(current_epoch_hour);
+        let peer_known: HashSet<u64> = peer_hello
+            .chunks_exact(8)
+            .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let own = self.outbox.iter().map(|(sid, (pkt, _))| (sid, pkt));
+        let relay = self.dtn.buffer.iter().map(|(sid, (pkt, _, _))| (sid, pkt));
+        own.chain(relay)
+            .filter(|(sid, _)| !peer_known.contains(sid))
+            .flat_map(|(_, pkt)| pkt.raw)
+            .collect()
+    }
+
+    /// Skrót zbioru oferowanych ramek (outbox + bufor DTN) do beaconu BLE: peer łączy się
+    /// tylko wtedy, gdy skrót zmienił się od ostatniej synchronizacji.
+    pub fn inventory_digest(&self) -> u64 {
+        let mut sids: Vec<u64> = self.outbox.keys().chain(self.dtn.buffer.keys()).copied().collect();
+        sids.sort_unstable();
+        let mut h = Hasher::new();
+        h.update(b"AETHER_INVENTORY_v1");
+        for sid in sids {
+            h.update(&sid.to_le_bytes());
+        }
+        u64::from_le_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
     }
 }

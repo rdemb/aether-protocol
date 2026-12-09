@@ -6,9 +6,11 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -28,8 +30,8 @@ import androidx.recyclerview.widget.RecyclerView
  * Design principles:
  *  - Pure #000000 OLED canvas (pixels physically OFF -> minimal screen power)
  *  - Zero heavy UI frameworks -> < 3 MB APK, instant launch, minimal RAM
- *  - Auto-shifts radio to ECO_SLEEP (0.8% duty cycle) when minimized, ACTIVE_CHAT while open
- *  - 5-second offline pairing modal + dual transport (BLE 5.0 Coded PHY & Ultrasonic 19.5 kHz)
+ *  - Skan BLE w trybie LOW_POWER po zminimalizowaniu, LOW_LATENCY gdy aplikacja jest na ekranie
+ *  - Parowanie offline (hasło + jawny wybór roli A/B) + transport BLE L2CAP (DTN) i ultradźwięk 19.5 kHz
  */
 class MainActivity : AppCompatActivity() {
 
@@ -44,7 +46,16 @@ class MainActivity : AppCompatActivity() {
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { startAndBindService() }
+    ) { granted ->
+        // Bez uprawnień radiowych serwis padłby na SecurityException — mówimy wprost, czego brakuje.
+        val missing = requiredRadioPermissions().filter { granted[it] != true && !hasPermission(it) }
+        if (missing.isEmpty()) {
+            startAndBindService()
+        } else {
+            statusLine.text = "Brak uprawnień: ${missing.joinToString { it.substringAfterLast('.') }}"
+            Toast.makeText(this, "AETHER potrzebuje uprawnień Bluetooth, by działać offline.", Toast.LENGTH_LONG).show()
+        }
+    }
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -141,9 +152,9 @@ class MainActivity : AppCompatActivity() {
         header.addView(pairBtn)
         root.addView(header)
 
-        // --- TELEMETRY STRIP (BLE Coded PHY / GNSS / DTN Courier Buffer) ---
+        // --- TELEMETRY STRIP (beacon / skan / bufor kuriera DTN) ---
         telemetryPills = TextView(this).apply {
-            text = "BLE 5.0 • GNSS • Bufor Kuriera DTN: 0"
+            text = "Beacon — • Skan — • Kurier DTN: 0"
             textSize = 10.5f
             setTextColor(Color.parseColor("#94A3B8"))
             setBackgroundColor(Color.parseColor("#05080F"))
@@ -218,12 +229,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderTelemetry(tel: RadioTelemetry) {
-        val peer = tel.pairedPeerName ?: "Niesparowany (kliknij PARUJ)"
+        val peer = tel.pairedPeerName?.let { "$it (rola ${tel.role})" } ?: "Niesparowany (kliknij PARUJ)"
         statusLine.text = "$peer • ${tel.powerMode.label}"
-        val phy = if (tel.codedPhySupported) "Coded PHY S=8" else "BLE 1M"
-        val gnss = if (tel.gnssCalibrated) "GNSS: LOCK" else "Zegar lokalny"
+        val beacon = if (tel.beaconOn) "Beacon ON" else "Beacon OFF"
+        val scan = if (tel.scanOn) "Skan ON" else "Skan OFF"
         val rssi = tel.lastRssi?.let { " • ${it} dBm" } ?: ""
-        telemetryPills.text = "$phy • $gnss • Kurier DTN: ${tel.relayBufferCount} (przekazano ${tel.relayedOutCount})$rssi"
+        telemetryPills.text = "$beacon • $scan • Kurier DTN: ${tel.relayBufferCount} • Synchronizacje: ${tel.syncCount}$rssi"
         powerBtn.text = if (manualEcoLock) "ECO ON" else "AUTO"
     }
 
@@ -234,40 +245,54 @@ class MainActivity : AppCompatActivity() {
         }
         val etName = EditText(this).apply {
             hint = "Nazwa kontaktu (np. Żona / Mąż)"
-            setText("Żona")
         }
         val etPass = EditText(this).apply {
             hint = "Wspólne hasło parowania offline"
-            setText("AETHER-2026")
-        }
-        val roleSwitch = Switch(this).apply {
-            text = "Ten telefon to Telefon A (Inicjator) — na drugim ODZNACZ!"
-            isChecked = true
-            setPadding(0, dp(10), 0, dp(4))
         }
         layout.addView(etName)
         layout.addView(etPass)
-        layout.addView(roleSwitch)
+
+        // Role muszą być RÓŻNE na obu telefonach (A/A albo B/B = klucze się nie zgodzą),
+        // więc nie ma wartości domyślnej — każdy telefon wybiera rolę świadomie.
+        fun pair(isInitiator: Boolean) {
+            val pass = etPass.text.toString()
+            if (pass.isBlank()) {
+                Toast.makeText(this, "Hasło nie może być puste.", Toast.LENGTH_LONG).show()
+                return
+            }
+            val name = etName.text.toString().ifBlank { "Kontakt" }
+            bleService?.configurePairing(name, pass, isInitiator)
+        }
 
         AlertDialog.Builder(this)
             .setTitle("Parowanie Offline (Zero Serwerów)")
-            .setMessage("Wpiszcie to samo hasło na obu telefonach. Na Twoim zostaw 'Telefon A' włączone, na telefonie żony wyłącz.")
+            .setMessage("Wpiszcie to samo hasło na obu telefonach. Na jednym naciśnij „Jestem A”, na drugim „Jestem B”.")
             .setView(layout)
-            .setPositiveButton("Sparuj E2E") { _, _ ->
-                val name = etName.text.toString().ifBlank { "Kontakt" }
-                val pass = etPass.text.toString().ifBlank { "AETHER-2026" }
-                bleService?.configurePairing(name, pass, roleSwitch.isChecked)
-            }
+            .setPositiveButton("Jestem A") { _, _ -> pair(isInitiator = true) }
+            .setNeutralButton("Jestem B") { _, _ -> pair(isInitiator = false) }
             .setNegativeButton("Później", null)
             .show()
     }
 
-    private fun requestRadioPermissions() {
-        val perms = mutableListOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.RECORD_AUDIO)
+    /** Uprawnienia, bez których radio nie wystartuje (mikrofon i powiadomienia są opcjonalne). */
+    private fun requiredRadioPermissions(): List<String> =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            perms += Manifest.permission.BLUETOOTH_ADVERTISE
-            perms += Manifest.permission.BLUETOOTH_SCAN
+            listOf(
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            )
+        } else {
+            // Android 10–11: skan BLE wymaga lokalizacji.
+            listOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
+
+    private fun hasPermission(perm: String) =
+        ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED
+
+    private fun requestRadioPermissions() {
+        val perms = requiredRadioPermissions().toMutableList()
+        perms += Manifest.permission.RECORD_AUDIO
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             perms += Manifest.permission.POST_NOTIFICATIONS
         }
@@ -275,6 +300,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startAndBindService() {
+        // Android 10–11 przy wyłączonej lokalizacji zwraca pusty skan BLE bez żadnego błędu.
+        val lm = getSystemService(LocationManager::class.java)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !lm.isLocationEnabled) {
+            Toast.makeText(this, "Włącz lokalizację — bez niej Android 10/11 nie widzi innych telefonów.", Toast.LENGTH_LONG).show()
+        }
         val intent = Intent(this, AetherBleService::class.java)
         ContextCompat.startForegroundService(this, intent)
         bindService(intent, conn, Context.BIND_AUTO_CREATE)

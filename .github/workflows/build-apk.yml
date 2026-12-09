@@ -17,8 +17,8 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
 
-      - name: Run Rust RFC-0001 & RFC-0002 Compliance Tests
-        run: cargo test --release --test rfc_compliance -- --nocapture
+      - name: Run Rust aether-core tests (RFC compliance + field regressions)
+        run: cargo test --release -p aether-core -- --nocapture
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked

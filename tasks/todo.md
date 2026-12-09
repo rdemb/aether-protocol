@@ -11,16 +11,25 @@
 ## Faza 0 — dwa telefony obok siebie wymieniają wiadomości (cel: 1–2 tygodnie)
 Kryterium akceptacji: 100 wiadomości A→B i B→A, telefony 10 m od siebie, ekran WYŁĄCZONY, ≥ 95% doręczeń w ≤ 60 s.
 
-- [ ] Test reprodukcyjny w `crates/aether-core/tests/` dla scenariuszy A–F (najpierw czerwony, potem zielony)
-- [ ] A: okno tagów `[E-24, E+1]` liczone tylko przy parowaniu (`messenger.rs` `pair_contact`/`precompute_rx_tags`) → przesuwne okno odświeżane co godzinę
-- [ ] B/E: lookahead = 64 i brak zapisu `next_seq` → okno przesuwne po ostatnim odebranym `seq` + trwały zapis liczników TX/RX
-- [ ] C: przełącznik „Telefon A” domyślnie włączony na obu telefonach (`MainActivity.kt` `showPairingDialog`) → rola wyznaczana deterministycznie (np. porównanie kluczy publicznych z QR)
-- [ ] F: wymagany PoW zależny od zapełnienia bufora odrzuca własne wiadomości (37/40) → dla wiadomości z trafionym tagiem nie podnosić progu
-- [ ] BLE: AD = 256 B (> 251 B jednego AUX_ADV_IND) → mała ramka odkrywcza w reklamie + transfer danych po połączeniu (L2CAP CoC / GATT)
-- [ ] BLE: usunąć harmonogram slotów GNSS; ciągła reklama sterowana przez kontroler + skan `SCAN_MODE_LOW_POWER` z filtrem sprzętowym (stały identyfikator usługi)
-- [ ] BLE: obsłużyć `onAdvertisingSetStarted` / `onScanFailed` i logować błędy (dziś każda awaria jest cicha)
-- [ ] BLE: reklamować na 1M PHY (Coded tylko jako dodatkowy zestaw) — telefon bez Coded PHY dziś nie słyszy telefonu z Coded
-- [ ] Android: brak uprawnień → `startForeground` rzuca wyjątek; `engine.close()` przed `scope.cancel()` w `onDestroy` (ryzyko use-after-free)
+### 0a. Rdzeń Rust (weryfikowalny tutaj, `cargo test`)
+- [x] Testy regresyjne w `crates/aether-core/tests/field_regressions.rs` dla A, B, E, F + wymiana DTN przez kuriera (najpierw czerwone) — 7/7 zielone
+- [x] A+B: okno tagów liczone raz przy parowaniu → przesuwne okno `seq ∈ [hi+1-32, hi+1+64)` × epoki `[now-72h, now+1h]`, przebudowa przy zmianie epoki i po każdym odebraniu
+- [x] E: liczniki `tx_next_seq` / `rx_next_seq` eksportowane i odtwarzane po restarcie (`session_counters` / `restore_session_counters`)
+- [x] F: dla ramki z trafionym tagiem próg PoW bez dopłaty za zapełnienie bufora
+- [x] Outbox własnych wiadomości (do 72 h) + synchronizacja przy spotkaniu: `sync_hello` (znane SID) → `sync_offer` (czego peer nie ma) → `inventory_digest` do beaconu
+- [ ] CI uruchamia wszystkie testy `aether-core`, nie tylko `rfc_compliance` (zmienione w `build-apk.yml`, czeka na przebieg CI)
+
+### 0b. Transport Android (weryfikacja: CI + test na 2 telefonach)
+Stan: kod napisany; `aether-ffi` kompiluje się pod `aarch64-linux-android`; kompilacja Kotlina i APK — w CI; działanie — dopiero na telefonach.
+- [ ] Beacon: zwykła reklama BLE (31 B, 1M PHY, działa na każdym telefonie) z ID producenta 0xFFFF + magic `AE` → sprzętowy `ScanFilter`, skan przy wyłączonym ekranie
+- [ ] Jeden ciągły skan (`LOW_POWER` / `LOW_LATENCY` przy otwartej aplikacji) — bez restartów co slot, więc bez limitu 5/30 s
+- [ ] Transfer: L2CAP CoC (`listenUsingInsecureL2capChannel`), inicjuje strona z mniejszym nonce, sesja tylko gdy zmienił się digest
+- [ ] Usunięcie `GnssSlotScheduler` (błąd wieku fixu GPS) i `BleFrameFolder` (ramka 256 B); epoka z zegara systemowego
+- [ ] Obsługa i logowanie `onAdvertisingSetStarted` / `onScanFailed` / błędów L2CAP (tag logcat: `AETHER`)
+- [ ] C: rola A/B wybierana jawnie w dialogu (brak domyślnej), rola widoczna w pasku stanu
+- [ ] Uprawnienia: `BLUETOOTH_CONNECT`, start serwisu tylko po nadaniu uprawnień; `onDestroy`: `scope.cancel()` przed `engine.close()`
+- [ ] minSdk 26 → 29 (L2CAP CoC wymaga Androida 10)
+- [ ] Najpierw goły test transportu (rada Neona): wiadomość testowa między telefonami + logcat, dopiero potem pełny scenariusz akceptacyjny
 
 ## Faza 1 — telefon w kieszeni jako kurier DTN
 Kryterium: 3 telefony (A, kurier C, B), C przenosi wiadomość między A i B, które nigdy się nie spotkały; wszystkie z wyłączonym ekranem.
@@ -29,9 +38,18 @@ Kryterium: 3 telefony (A, kurier C, B), C przenosi wiadomość między A i B, kt
 - [ ] Role energetyczne: telefon ładowany (auto, powerbank) = agresywny przekaźnik; niska bateria = tylko odbiór
 - [ ] Symulator modelujący faktycznie zaimplementowany protokół (dziś zakłada 22 pakiety w obie strony na spotkanie)
 
+- [ ] Wybór kurierów wg „entropii spotkań” (pomysł Neona ≈ PRoPHET): więcej kopii dla węzłów, które mijają wielu ludzi
+- [ ] Parowanie przez QR (klucz 256-bit zamiast hasła; rola A/B rozstrzygana przez to, kto pokazuje kod)
+- [ ] Wiadomość „sealed box” do klucza X25519 odbiorcy (pomysł Carbona) — wykorzystuje efemeryczny klucz, który dziś jest generowany i wyrzucany
+
 ## Faza 2 — zasięg poza „kilkadziesiąt metrów”
+- [ ] Most akustyczny do krótkofalówki PMR446 (pomysł obu modeli; sprawdzone w praktyce przez APRS/AFSK): modem w paśmie mowy ~1–3 kHz z odzyskiwaniem zegara; realnie 1–3 km w mieście; do sprawdzenia legalność transmisji danych na PMR446 (UKE)
 - [ ] Most BLE ↔ LoRa (węzły ESP32 + SX1262, ekosystem Meshtastic/Reticulum); ramka 254 B ≈ limit LoRa 255 B
 - [ ] Stałe „skrzynki kontaktowe” (ESP32 + powerbank) w schronach/sklepach jako zawsze włączone bufory DTN
+
+## Faza 3 — adopcja
+- [ ] Rozsiewanie APK offline: `LocalOnlyHotspot` + serwer HTTP z `applicationInfo.sourceDir` + kod QR (pomysł Carbona); alternatywnie Quick Share
+- [ ] Zmierzyć pasmo audio na realnych telefonach testem sweep 1–22 kHz (pomysł Neona) zanim zapadnie decyzja o ultradźwiękach
 
 ## Odłożone / do decyzji
 - [ ] Ultradźwięki: dekoder nie śledzi rozjazdu zegarów próbkowania (≥ 20 ppm → błąd); sensowne co najwyżej do parowania na < 1 m — do decyzji, czy w ogóle utrzymywać

@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Zero-Internet Messenger Permissions: BLE 5.0 + Passive GNSS + Ultrasonic Audio -->
+    <!-- Uprawnienia komunikatora bez internetu: beacon BLE + kanał L2CAP + ultradźwięk -->
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <!-- Android 12+: wymagane do otwarcia i przyjęcia kanału L2CAP -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />

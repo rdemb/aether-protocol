@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "org.aether.radio"
-        minSdk = 26 // Android 8.0+ (BLE 5.0 Extended Advertising & Coded PHY)
+        minSdk = 29 // Android 10+: kanały L2CAP CoC (listenUsingInsecureL2capChannel)
         targetSdk = 35
         versionCode = 4
         versionName = "0.4.0-messenger"

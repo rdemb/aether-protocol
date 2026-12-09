@@ -71,12 +71,30 @@ impl MobileAetherEngine {
         }
     }
 
-    pub fn pop_next_relay_packet(&self, gnss_epoch_hour: u64) -> Vec<u8> {
+    /// Odtwarza liczniki sesji po restarcie aplikacji (z SharedPreferences).
+    pub fn restore_counters(&self, contact_id: u32, tx_next_seq: u32, rx_next_seq: u32, epoch_hour: u64) {
         let mut guard = self.messenger.lock().unwrap();
-        guard
-            .next_relay_packet(gnss_epoch_hour)
-            .map(|a| a.to_vec())
-            .unwrap_or_default()
+        guard.restore_session_counters(contact_id, tx_next_seq, rx_next_seq, epoch_hour);
+    }
+
+    /// Liczniki sesji do zapisu: (następny seq nadawczy, najwyższy odebrany seq + 1).
+    pub fn session_counters(&self, contact_id: u32) -> Option<(u32, u32)> {
+        self.messenger.lock().unwrap().session_counters(contact_id)
+    }
+
+    /// Synchronizacja przy spotkaniu, krok 1: znane SID (8 B LE każdy).
+    pub fn sync_hello(&self) -> Vec<u8> {
+        self.messenger.lock().unwrap().sync_hello()
+    }
+
+    /// Synchronizacja przy spotkaniu, krok 2: ramki 254 B, których peer nie zna.
+    pub fn sync_offer(&self, peer_hello: &[u8], epoch_hour: u64) -> Vec<u8> {
+        self.messenger.lock().unwrap().sync_offer(peer_hello, epoch_hour)
+    }
+
+    /// Skrót oferowanego zbioru ramek do beaconu BLE.
+    pub fn inventory_digest(&self) -> u64 {
+        self.messenger.lock().unwrap().inventory_digest()
     }
 
     pub fn export_minisketch_176b(&self) -> Vec<u8> {
@@ -205,18 +223,88 @@ mod android_jni {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativePopRelayPacket(
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeRestoreCounters(
+        _env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        contact_id: jint,
+        tx_next_seq: jint,
+        rx_next_seq: jint,
+        epoch_hour: jlong,
+    ) {
+        if handle == 0 {
+            return;
+        }
+        let engine = unsafe { &*(handle as *const MobileAetherEngine) };
+        engine.restore_counters(
+            contact_id.max(0) as u32,
+            tx_next_seq.max(0) as u32,
+            rx_next_seq.max(0) as u32,
+            epoch_hour.max(0) as u64,
+        );
+    }
+
+    /// Zwraca liczniki spakowane w jeden jlong: (tx_next_seq << 32) | rx_next_seq; -1 = brak sesji.
+    #[no_mangle]
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeSessionCounters(
+        _env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        contact_id: jint,
+    ) -> jlong {
+        if handle == 0 {
+            return -1;
+        }
+        let engine = unsafe { &*(handle as *const MobileAetherEngine) };
+        match engine.session_counters(contact_id.max(0) as u32) {
+            Some((tx, rx)) => (((tx as u64) << 32) | rx as u64) as jlong,
+            None => -1,
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeSyncHello(
         env: JNIEnv,
         _class: JClass,
         handle: jlong,
-        gnss_epoch_hour: jlong,
     ) -> jbyteArray {
         if handle == 0 {
             return env.byte_array_from_slice(&[]).unwrap().into_raw();
         }
         let engine = unsafe { &*(handle as *const MobileAetherEngine) };
-        let pkt = engine.pop_next_relay_packet(gnss_epoch_hour.max(0) as u64);
-        env.byte_array_from_slice(&pkt).unwrap().into_raw()
+        env.byte_array_from_slice(&engine.sync_hello()).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeSyncOffer(
+        env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+        peer_hello: JByteArray,
+        epoch_hour: jlong,
+    ) -> jbyteArray {
+        if handle == 0 {
+            return env.byte_array_from_slice(&[]).unwrap().into_raw();
+        }
+        let Ok(hello) = env.convert_byte_array(peer_hello) else {
+            return env.byte_array_from_slice(&[]).unwrap().into_raw();
+        };
+        let engine = unsafe { &*(handle as *const MobileAetherEngine) };
+        let offer = engine.sync_offer(&hello, epoch_hour.max(0) as u64);
+        env.byte_array_from_slice(&offer).unwrap().into_raw()
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_aether_radio_AetherNativeBridge_nativeInventoryDigest(
+        _env: JNIEnv,
+        _class: JClass,
+        handle: jlong,
+    ) -> jlong {
+        if handle == 0 {
+            return 0;
+        }
+        let engine = unsafe { &*(handle as *const MobileAetherEngine) };
+        engine.inventory_digest() as jlong
     }
 
     #[no_mangle]

@@ -83,7 +83,12 @@ impl DtnNode {
         let Some(epoch_hour) = resolve_gnss_epoch(current_epoch_hour, epoch_lsb) else {
             return IngestDecision::RejectedStaleEpoch;
         };
-        let Ok(pow_bits) = verify_packet_pow(&pkt, self.buffer_fill_pct()) else {
+        // Ramka adresowana do mnie (trafiony tag) nie zajmuje bufora kurierskiego, więc nie płaci
+        // dopłaty PoW za jego zapełnienie — inaczej tłok w okolicy blokowałby własne wiadomości.
+        let addressed_to_me = ctrl.packet_class == PacketClass::DataRatchet
+            && self.tag_index.lookup(pkt.oblivious_tag()).is_some();
+        let fill_pct = if addressed_to_me { 0 } else { self.buffer_fill_pct() };
+        let Ok(pow_bits) = verify_packet_pow(&pkt, fill_pct) else {
             return IngestDecision::RejectedInsufficientPow;
         };
         let sid = pkt.short_id();

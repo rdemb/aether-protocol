@@ -25,6 +25,9 @@ use crate::wire::{
     PACKET_SIZE,
 };
 
+/// Nagłówek pliku stanu (`export_state`), wersja 1.
+const STATE_MAGIC: &[u8] = b"AETHST01";
+
 /// Okno przesuwne tagów odbiorczych: ile numerów `seq` wstecz od najwyższego odebranego
 /// (tolerancja zmiany kolejności przez DTN) i ile do przodu (wiadomości jeszcze w drodze).
 pub const RX_WINDOW_BACK: u32 = 32;
@@ -40,6 +43,8 @@ pub enum MessengerError {
     CryptoFailure,
     #[error("Wire encoding error")]
     WireFailure,
+    #[error("Corrupted or foreign engine state file")]
+    CorruptedState,
 }
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
@@ -449,5 +454,92 @@ impl AetherMessenger {
             h.update(&sid.to_le_bytes());
         }
         u64::from_le_bytes(h.finalize().as_bytes()[0..8].try_into().unwrap())
+    }
+
+    /// Stan silnika do trwałego zapisu (aplikacja trzyma go w jednym pliku zapisywanym atomowo):
+    /// liczniki sesji, znane SID i outbox. Bez tego restart telefonu gubi niewysłane wiadomości,
+    /// a doręczone wracają od peera jako „nowe” albo zapychają bufor kurierski.
+    ///
+    /// Format v1 (LE): `STATE_MAGIC` | u32 n × (u32 kontakt, u32 tx_next, u32 rx_next)
+    /// | u32 n × u64 SID | u32 n × (u64 epoka, ramka 254 B). Klucze nie trafiają do pliku —
+    /// po restarcie pochodzą z ponownego parowania z zapisanego hasła.
+    pub fn export_state(&self) -> Vec<u8> {
+        let mut out = STATE_MAGIC.to_vec();
+        out.extend((self.sessions.len() as u32).to_le_bytes());
+        for s in self.sessions.values() {
+            for v in [s.contact_id, s.tx_tag_chain.next_seq, s.rx_next_seq] {
+                out.extend(v.to_le_bytes());
+            }
+        }
+        out.extend((self.dtn.seen_cache.len() as u32).to_le_bytes());
+        for sid in &self.dtn.seen_cache {
+            out.extend(sid.to_le_bytes());
+        }
+        out.extend((self.outbox.len() as u32).to_le_bytes());
+        for (pkt, epoch) in self.outbox.values() {
+            out.extend(epoch.to_le_bytes());
+            out.extend(pkt.raw);
+        }
+        out
+    }
+
+    /// Odtwarza stan zapisany przez `export_state`. Kontakty muszą być już sparowane.
+    /// Uszkodzony plik jest odrzucany w całości, zanim cokolwiek zmieni się w silniku.
+    pub fn import_state(&mut self, blob: &[u8], current_epoch_hour: u64) -> Result<(), MessengerError> {
+        let mut r = StateReader { buf: blob };
+        if r.take(STATE_MAGIC.len())? != STATE_MAGIC {
+            return Err(MessengerError::CorruptedState);
+        }
+        let counters = (0..r.u32()?)
+            .map(|_| Ok((r.u32()?, r.u32()?, r.u32()?)))
+            .collect::<Result<Vec<_>, MessengerError>>()?;
+        let seen = (0..r.u32()?).map(|_| r.u64()).collect::<Result<Vec<_>, _>>()?;
+        let outbox = (0..r.u32()?)
+            .map(|_| {
+                let epoch = r.u64()?;
+                let pkt = OuterPacket::from_slice(r.take(PACKET_SIZE)?)
+                    .map_err(|_| MessengerError::CorruptedState)?;
+                Ok((epoch, pkt))
+            })
+            .collect::<Result<Vec<_>, MessengerError>>()?;
+        if !r.buf.is_empty() {
+            return Err(MessengerError::CorruptedState);
+        }
+
+        for (contact_id, tx_next_seq, rx_next_seq) in counters {
+            self.restore_session_counters(contact_id, tx_next_seq, rx_next_seq, current_epoch_hour);
+        }
+        self.dtn.seen_cache.extend(seen);
+        for (epoch, pkt) in outbox {
+            let sid = pkt.short_id();
+            self.dtn.seen_cache.insert(sid);
+            self.outbox.insert(sid, (pkt, epoch));
+        }
+        self.prune_expired(current_epoch_hour);
+        Ok(())
+    }
+}
+
+/// Czytnik formatu `export_state`: każdy brakujący bajt oznacza uszkodzony plik.
+struct StateReader<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> StateReader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], MessengerError> {
+        if self.buf.len() < n {
+            return Err(MessengerError::CorruptedState);
+        }
+        let (head, tail) = self.buf.split_at(n);
+        self.buf = tail;
+        Ok(head)
+    }
+
+    fn u32(&mut self) -> Result<u32, MessengerError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, MessengerError> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
     }
 }

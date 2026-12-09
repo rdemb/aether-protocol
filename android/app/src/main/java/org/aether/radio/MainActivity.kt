@@ -1,7 +1,10 @@
 package org.aether.radio
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,9 +14,12 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -61,12 +67,16 @@ class MainActivity : AppCompatActivity() {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val svc = (service as AetherBleService.LocalBinder).getService()
             bleService = svc
-            adapter.replaceAll(svc.messageHistory)
+            adapter.replaceAll(svc.historySnapshot())
             svc.onChatUpdated = { msg ->
                 runOnUiThread {
                     adapter.addMessage(msg)
                     recycler.scrollToPosition((adapter.itemCount - 1).coerceAtLeast(0))
                 }
+            }
+            // Status „Przekazano ✓” zmienia istniejące dymki, więc odświeżamy całą listę.
+            svc.onHistoryChanged = {
+                runOnUiThread { adapter.replaceAll(svc.historySnapshot()) }
             }
             svc.onTelemetryUpdated = { tel ->
                 runOnUiThread { renderTelemetry(tel) }
@@ -145,11 +155,14 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Tryb zasilania: ${next.label}", Toast.LENGTH_SHORT).show()
         }
         val pairBtn = makePillButton("PARUJ", "#1E293B", "#F8FAFC") { showPairingDialog() }
+        val logBtn = makePillButton("LOG", "#1E293B", "#94A3B8") { showDiagnosticLog() }
 
         header.addView(titleCol)
         header.addView(powerBtn)
         header.addView(spaceX(6))
         header.addView(pairBtn)
+        header.addView(spaceX(6))
+        header.addView(logBtn)
         root.addView(header)
 
         // --- TELEMETRY STRIP (beacon / skan / bufor kuriera DTN) ---
@@ -231,10 +244,14 @@ class MainActivity : AppCompatActivity() {
     private fun renderTelemetry(tel: RadioTelemetry) {
         val peer = tel.pairedPeerName?.let { "$it (rola ${tel.role})" } ?: "Niesparowany (kliknij PARUJ)"
         statusLine.text = "$peer • ${tel.powerMode.label}"
-        val beacon = if (tel.beaconOn) "Beacon ON" else "Beacon OFF"
-        val scan = if (tel.scanOn) "Skan ON" else "Skan OFF"
         val rssi = tel.lastRssi?.let { " • ${it} dBm" } ?: ""
-        telemetryPills.text = "$beacon • $scan • Kurier DTN: ${tel.relayBufferCount} • Synchronizacje: ${tel.syncCount}$rssi"
+        telemetryPills.text = if (!tel.bluetoothOn) {
+            "Bluetooth WYŁĄCZONY — włącz go (tryb samolotowy też go wyłącza)"
+        } else {
+            val beacon = if (tel.beaconOn) "Beacon ON" else "Beacon OFF"
+            val scan = if (tel.scanOn) "Skan ON" else "Skan OFF"
+            "$beacon • $scan • Kurier DTN: ${tel.relayBufferCount} • Synchronizacje: ${tel.syncCount}$rssi"
+        }
         powerBtn.text = if (manualEcoLock) "ECO ON" else "AUTO"
     }
 
@@ -299,6 +316,46 @@ class MainActivity : AppCompatActivity() {
         permLauncher.launch(perms.toTypedArray())
     }
 
+    /** Log diagnostyczny radia do skopiowania i wklejenia — test w terenie bez komputera. */
+    private fun showDiagnosticLog() {
+        val log = bleService?.diagnosticLog()?.ifEmpty { null }
+            ?: "Brak wpisów — serwis radia nie działa (sprawdź uprawnienia)."
+        val body = TextView(this).apply {
+            text = log
+            typeface = Typeface.MONOSPACE
+            textSize = 10f
+            setTextIsSelectable(true)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply {
+            addView(body)
+            post { fullScroll(View.FOCUS_DOWN) }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Log diagnostyczny AETHER")
+            .setView(scroll)
+            .setPositiveButton("Kopiuj") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("AETHER log", log))
+                Toast.makeText(this, "Skopiowano — wklej w czacie z Claude", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Zamknij", null)
+            .show()
+    }
+
+    /**
+     * Bez wyjątku od optymalizacji baterii Doze i nakładki producentów (Samsung, Xiaomi, Huawei)
+     * usypiają AETHER przy zgaszonym ekranie — a telefon w kieszeni to cały sens kuriera DTN.
+     */
+    @SuppressLint("BatteryLife")
+    private fun requestBatteryExemption() {
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm.isIgnoringBatteryOptimizations(packageName)) return
+        runCatching {
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
+        }
+    }
+
     private fun startAndBindService() {
         // Android 10–11 przy wyłączonej lokalizacji zwraca pusty skan BLE bez żadnego błędu.
         val lm = getSystemService(LocationManager::class.java)
@@ -308,12 +365,14 @@ class MainActivity : AppCompatActivity() {
         val intent = Intent(this, AetherBleService::class.java)
         ContextCompat.startForegroundService(this, intent)
         bindService(intent, conn, Context.BIND_AUTO_CREATE)
+        requestBatteryExemption()
     }
 
     override fun onDestroy() {
         bleService?.onChatUpdated = null
         bleService?.onTelemetryUpdated = null
         bleService?.onStatusToast = null
+        bleService?.onHistoryChanged = null
         runCatching { unbindService(conn) }
         super.onDestroy()
     }

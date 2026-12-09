@@ -11,11 +11,23 @@ android {
         applicationId = "org.aether.radio"
         minSdk = 29 // Android 10+: kanały L2CAP CoC (listenUsingInsecureL2capChannel)
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0-messenger"
+        versionCode = 5
+        versionName = "0.5.0-teren"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    signingConfigs {
+        getByName("debug") {
+            // Stały klucz DEBUG w repo (publiczne hasło „android”): każde APK z CI ma ten sam podpis,
+            // więc instaluje się jako aktualizacja — bez odinstalowania i utraty parowania.
+            // Tylko do testów: przed rozsiewaniem APK (Faza 3) — własny klucz release poza repo.
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
         }
     }
 

@@ -97,6 +97,9 @@ class AetherBleService : Service() {
     @Volatile private var powerMode = PowerMode.ECO_SLEEP
     @Volatile private var advertisingSet: AdvertisingSet? = null
     @Volatile private var beaconOn = false
+    // Digest ogłaszany w beaconie. Callback skanu (wątek główny) porównuje się z nim, zamiast pytać
+    // silnik — mutex silnika trzyma composeMessage przez cały PoW (1–3 s), co zamroziłoby UI.
+    @Volatile private var advertisedDigest = 0L
     @Volatile private var scanOn = false
     private var serverSocket: BluetoothServerSocket? = null
     private var localPsm = 0
@@ -307,8 +310,10 @@ class AetherBleService : Service() {
         }
     }
 
-    private fun currentBeacon() =
-        AetherBeacon(psm = localPsm, nonce = nodeNonce, digest = engine.inventoryDigest())
+    private fun currentBeacon(): AetherBeacon {
+        advertisedDigest = engine.inventoryDigest()
+        return AetherBeacon(psm = localPsm, nonce = nodeNonce, digest = advertisedDigest)
+    }
 
     @SuppressLint("MissingPermission")
     private fun startBeacon() {
@@ -328,8 +333,9 @@ class AetherBleService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun refreshBeacon() {
+        val beacon = currentBeacon()
         val set = advertisingSet ?: return
-        runCatching { set.setAdvertisingData(currentBeacon().toAdvertiseData()) }
+        runCatching { set.setAdvertisingData(beacon.toAdvertiseData()) }
             .onFailure { Log.w(TAG, "Beacon: aktualizacja danych nieudana", it) }
     }
 
@@ -395,7 +401,7 @@ class AetherBleService : Service() {
     @SuppressLint("MissingPermission")
     private fun maybeSync(device: BluetoothDevice, peer: AetherBeacon) {
         if (peer.nonce == nodeNonce || peer.psm == 0) return
-        val myDigest = engine.inventoryDigest()
+        val myDigest = advertisedDigest
         if (peer.digest == myDigest || syncedState[peer.nonce] == (peer.digest to myDigest)) return
         val now = SystemClock.elapsedRealtime()
         val last = lastAttemptMs[peer.nonce]

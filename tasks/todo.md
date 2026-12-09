@@ -32,7 +32,7 @@ Stan: kod napisany i skompilowany w CI (run 48381745181, a9ad715: Kotlin bez ost
 - [ ] Najpierw goły test transportu (rada Neona): wiadomość testowa między telefonami + logcat, dopiero potem pełny scenariusz akceptacyjny
 
 ### 0c. Iteracja 2 — po pierwszym teście w terenie (2026-12-09)
-Legenda: `[~]` = kod gotowy i skompilowany w CI, czeka na potwierdzenie na telefonach.
+Legenda: `[~]` = kod gotowy i skompilowany w CI (run 48390674836, Kotlin bez ostrzeżeń), czeka na potwierdzenie na telefonach.
 Wynik testu: 2 wiadomości A→B doszły („c”, „co tam?”), kolejne nie. B: `Synchronizacje: 5`, A: `Synchronizacje: 0`.
 Wniosek: wymiana kończy się sukcesem tylko po jednej stronie → druga traci potwierdzenie i **odrzuca to, co dostała** (B→A nie działałoby wcale).
 - [~] Wyścig przy zamykaniu L2CAP: `close()` porzuca niewysłane „done” → ramki peera przyjmowane od razu po odbiorze oferty, zamknięcie dopiero po `LINGER_MS`
@@ -41,7 +41,7 @@ Wniosek: wymiana kończy się sukcesem tylko po jednej stronie → druga traci p
 - [~] Status „Przekazano ✓” u nadawcy po potwierdzonej wymianie (dziś wszystko wisi na „czeka na spotkanie”)
 - [~] Ekran wyłączony: tryb ECO = `BALANCED` (przy zgaszonym ekranie AOSP schodzi z `LOW_POWER` do 512 ms / 10,24 s, z `BALANCED` do 183/730 ms), `PARTIAL_WAKE_LOCK` na czas sesji, prośba o wyjątek od optymalizacji baterii
 - [x] Trwały stan silnika (liczniki + znane SID + outbox) w jednym pliku atomowym: restart/aktualizacja nie gubi niewysłanych wiadomości i nie pokazuje doręczonych drugi raz (test regresyjny w Rust)
-- [~] Stały klucz debug w repo → kolejne APK instalują się jako aktualizacja, bez odinstalowania i ponownego parowania
+- [x] Stały klucz debug w repo → kolejne APK instalują się jako aktualizacja, bez odinstalowania i ponownego parowania (CI run 48391493547: certyfikat APK SHA-256 `a2c97371…2863ec8` = klucz z repo)
 
 ## Faza 1 — telefon w kieszeni jako kurier DTN
 Kryterium: 3 telefony (A, kurier C, B), C przenosi wiadomość między A i B, które nigdy się nie spotkały; wszystkie z wyłączonym ekranem.

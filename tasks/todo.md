@@ -17,18 +17,18 @@ Kryterium akceptacji: 100 wiadomości A→B i B→A, telefony 10 m od siebie, ek
 - [x] E: liczniki `tx_next_seq` / `rx_next_seq` eksportowane i odtwarzane po restarcie (`session_counters` / `restore_session_counters`)
 - [x] F: dla ramki z trafionym tagiem próg PoW bez dopłaty za zapełnienie bufora
 - [x] Outbox własnych wiadomości (do 72 h) + synchronizacja przy spotkaniu: `sync_hello` (znane SID) → `sync_offer` (czego peer nie ma) → `inventory_digest` do beaconu
-- [ ] CI uruchamia wszystkie testy `aether-core`, nie tylko `rfc_compliance` (zmienione w `build-apk.yml`, czeka na przebieg CI)
+- [x] CI uruchamia wszystkie testy `aether-core`, nie tylko `rfc_compliance` (run 48381745181: 7 + 8 testów zielonych)
 
 ### 0b. Transport Android (weryfikacja: CI + test na 2 telefonach)
-Stan: kod napisany; `aether-ffi` kompiluje się pod `aarch64-linux-android`; kompilacja Kotlina i APK — w CI; działanie — dopiero na telefonach.
+Stan: kod napisany i skompilowany w CI (run 48381745181, a9ad715: Kotlin bez ostrzeżeń, APK 3,9 MB jako artefakt). Pozycje zachowania radia odhaczam dopiero po teście na telefonach.
 - [ ] Beacon: zwykła reklama BLE (31 B, 1M PHY, działa na każdym telefonie) z ID producenta 0xFFFF + magic `AE` → sprzętowy `ScanFilter`, skan przy wyłączonym ekranie
 - [ ] Jeden ciągły skan (`LOW_POWER` / `LOW_LATENCY` przy otwartej aplikacji) — bez restartów co slot, więc bez limitu 5/30 s
 - [ ] Transfer: L2CAP CoC (`listenUsingInsecureL2capChannel`), inicjuje strona z mniejszym nonce, sesja tylko gdy zmienił się digest
-- [ ] Usunięcie `GnssSlotScheduler` (błąd wieku fixu GPS) i `BleFrameFolder` (ramka 256 B); epoka z zegara systemowego
+- [x] Usunięcie `GnssSlotScheduler` (błąd wieku fixu GPS) i `BleFrameFolder` (ramka 256 B); epoka z zegara systemowego
 - [ ] Obsługa i logowanie `onAdvertisingSetStarted` / `onScanFailed` / błędów L2CAP (tag logcat: `AETHER`)
-- [ ] C: rola A/B wybierana jawnie w dialogu (brak domyślnej), rola widoczna w pasku stanu
-- [ ] Uprawnienia: `BLUETOOTH_CONNECT`, start serwisu tylko po nadaniu uprawnień; `onDestroy`: `scope.cancel()` przed `engine.close()`
-- [ ] minSdk 26 → 29 (L2CAP CoC wymaga Androida 10)
+- [x] C: rola A/B wybierana jawnie w dialogu (brak domyślnej), rola widoczna w pasku stanu
+- [x] Uprawnienia: `BLUETOOTH_CONNECT`, start serwisu tylko po nadaniu uprawnień; `onDestroy`: `scope.cancel()` przed `engine.close()`
+- [x] minSdk 26 → 29 (L2CAP CoC wymaga Androida 10)
 - [ ] Najpierw goły test transportu (rada Neona): wiadomość testowa między telefonami + logcat, dopiero potem pełny scenariusz akceptacyjny
 
 ## Faza 1 — telefon w kieszeni jako kurier DTN
